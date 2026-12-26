@@ -2,7 +2,7 @@
 # (needs run_composio_tool, proxy_execute, upload_local_file). The caller sets YT_ACC, YT_CH and BASE.
 # Every video goes up as private. The channel id in YouTube's own answer is checked before a publish time is set, so nothing can go public on another channel.
 # It reads the channel first and never uploads a title that is already there. It never deletes or edits any other video.
-import json, os, re, threading, time, urllib.request, datetime as dt
+import json, os, re, sys, threading, time, urllib.request, datetime as dt
 from concurrent.futures import ThreadPoolExecutor
 UTC, MIN, HOUR = dt.timezone.utc, dt.timedelta(minutes=1), dt.timedelta(hours=1)
 DIR = os.path.join(os.path.expanduser('~'), 'yt-dec25'); os.makedirs(DIR, exist_ok=True)
@@ -18,8 +18,12 @@ def short(e): return re.sub(r'\s+', ' ', str(e))[:220]
 def url(v): return 'https://www.youtube.com/shorts/' + v
 def why(e):
     e = str(e)
-    if re.search(r'uploadLimitExceeded|exceeded the number of videos', e, re.I): return 'CHANNEL LIMIT'
+    if re.search(r'uploadLimitExceeded|number of videos they may upload|daily video upload limit', e, re.I): return 'CHANNEL LIMIT'
     return 'WAITING' if re.search(r'quota|rateLimitExceeded|RESOURCE_EXHAUSTED', e, re.I) else 'ERROR'
+def printed(k):
+    # Composio's helper retries by itself and only prints YouTube's first answer, so read what it printed
+    try: return sys.stdout.getvalue()[k:]
+    except Exception: return ''
 def load():
     try: return json.load(open(LEDGER))
     except Exception: return {}
@@ -86,9 +90,10 @@ def upload(q):
     if os.path.getsize(p) != q['bytes']: return None, 'ERROR', 'the hosted file has the wrong size'
     up, e = upload_local_file(p); key = (up or {}).get('s3key') or ((up or {}).get('data') or {}).get('s3key')
     if e or not key: return None, 'ERROR', 'could not stage the file: ' + short(e)
+    k = len(printed(0))
     r, e = run_composio_tool('YOUTUBE_MULTIPART_UPLOAD_VIDEO', {'title': q['title'], 'description': q['description'], 'tags': q['tags'], 'categoryId': '27', 'privacyStatus': 'private', 'videoFile': {'name': q['slug'] + '.mp4', 'mimetype': 'video/mp4', 's3key': key}}, account=YT_ACC)
     v = ((r or {}).get('data') or {}).get('video') or {}
-    if not v.get('id'): return None, why(e), short(e or r)
+    if not v.get('id'): return None, 'CHANNEL LIMIT' if why(printed(k)) == 'CHANNEL LIMIT' else why(e), short(e or r)
     if (v.get('snippet') or {}).get('channelId') != YT_CH: return v['id'], 'WRONG CHANNEL', str((v.get('snippet') or {}).get('channelTitle'))
     return v['id'], 'OK', ''
 def job(at, q, have):
@@ -121,8 +126,9 @@ def sync(budget=75, width=3):
     try:
         have, todo, fix = state()
         jobs = slots(todo + fix, {h['at'] for h in have.values() if h['at']}, now())
+        w = 1   # one upload first, to see if YouTube accepts any, then several at a time
         while jobs and time.time() - t0 < budget:
-            batch, jobs = jobs[:width], jobs[width:]
+            batch, jobs, w = jobs[:w], jobs[w:], width
             with ThreadPoolExecutor(width) as ex: res = list(ex.map(lambda j: job(j[0], j[1], have), batch))
             for s, code, msg in res: print('YOUTUBE', 'UPLOADED' if code == 'OK' else code, s, '|', msg)
             codes = {c for _, c, _ in res}
